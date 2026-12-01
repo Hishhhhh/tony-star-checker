@@ -71,6 +71,60 @@ def download_soundcloud_with_ytdlp(url, output_base="temp_sc_track"):
         print(f"SoundCloud yt-dlp download failed: {e}")
     return None, None
 
+def fetch_post_image(post_data, post_text, headers):
+    media = post_data.get("media") or []
+    first_media = media[0] if (isinstance(media, list) and len(media) > 0 and isinstance(media[0], dict)) else {}
+    user_data = post_data.get("user") or {}
+
+    candidates = [
+        first_media.get("thumbnail"),
+        first_media.get("largeUrl"),
+        first_media.get("originalUrl"),
+        post_data.get("imageUrl"),
+        post_data.get("image"),
+    ]
+
+    is_pfp_update = "profile picture" in post_text.lower() or "profile photo" in post_text.lower()
+    if is_pfp_update:
+        candidates.extend([
+            user_data.get("profilePic"),
+            user_data.get("profile_picture"),
+            post_data.get("profilePicture"),
+        ])
+
+    image_url = None
+    for candidate in candidates:
+        if candidate and isinstance(candidate, str):
+            candidate_clean = candidate.strip()
+            if "fbcdn.net" in candidate_clean or any(ext in candidate_clean.lower() for ext in [".jpg", ".jpeg", ".png", ".webp"]):
+                image_url = candidate_clean
+                break
+
+    if not image_url:
+        return None, None
+
+    download_headers = {
+        **headers,
+        "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+    }
+    urls_to_try = [image_url]
+    alt_url = re.sub(r"https://scontent\.[^/]+\.fbcdn\.net", "https://scontent.xx.fbcdn.net", image_url)
+    if alt_url != image_url:
+        urls_to_try.append(alt_url)
+
+    for attempt_url in urls_to_try:
+        try:
+            print(f"Downloading image asset: {attempt_url[:60]}...")
+            img_res = requests.get(attempt_url, headers=download_headers, timeout=20)
+            if img_res.status_code == 200 and len(img_res.content) > 0:
+                return img_res.content, urls_to_try[-1]
+            else:
+                print(f"Image download returned HTTP {img_res.status_code}")
+        except Exception as err:
+            print(f"Image download error on {attempt_url[:45]}...: {err}")
+
+    return None, urls_to_try[-1]
+
 def send_to_discord(post_data):
     if not DISCORD_WEBHOOK_URL:
         print("Error: Webhook URL secret not set.")
