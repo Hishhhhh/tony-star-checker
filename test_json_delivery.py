@@ -160,48 +160,79 @@ def send_to_discord(post_data):
         or post_data.get("videoUrl")
     )
 
-    # BRANCH 1: Try downloading video via yt-dlp
+    sc_match = re.search(r"(https?://(?:www\.|m\.|on\.)?soundcloud\.com/[^\s<>\"')]+)", f"{post_text} {post_url}")
+    sc_url = sc_match.group(1) if sc_match else None
+
+    # BRANCH 1: Video / Reel (+ optional SoundCloud audio if combined size < 24 MB)
     if is_reel_or_video and post_url:
         video_file = download_reel_with_ytdlp(post_url, "temp_reel.mp4")
         if video_file:
+            audio_file, display_filename = (None, None)
+            if sc_url:
+                audio_file, display_filename = download_soundcloud_with_ytdlp(sc_url)
             try:
-                file_size_mb = os.path.getsize(video_file) / (1024 * 1024)
+                vid_size = os.path.getsize(video_file)
+                aud_size = os.path.getsize(audio_file) if audio_file else 0
+                file_size_mb = vid_size / (1024 * 1024)
                 print(f"Downloaded video successfully ({file_size_mb:.2f} MB). Uploading to Discord...")
                 payload = {"content": content}
-                with open(video_file, "rb") as f:
+
+                with open(video_file, "rb") as vf:
                     files = {
                         "payload_json": (None, json.dumps(payload), "application/json"),
-                        "file": ("reel.mp4", f, "video/mp4")
+                        "files[0]": ("reel.mp4", vf, "video/mp4"),
                     }
-                    res = requests.post(DISCORD_WEBHOOK_URL, files=files, timeout=90)
+                    if audio_file and (vid_size + aud_size) < 24 * 1024 * 1024:
+                        mime_type = "audio/mp4" if display_filename.endswith(".m4a") else "audio/mpeg"
+                        with open(audio_file, "rb") as af:
+                            files["files[1]"] = (display_filename, af, mime_type)
+                            res = requests.post(DISCORD_WEBHOOK_URL, files=files, timeout=90)
+                    else:
+                        res = requests.post(DISCORD_WEBHOOK_URL, files=files, timeout=90)
+
                 print(f"Direct Discord upload (playable video): status {res.status_code}")
                 if os.path.exists(video_file):
                     os.remove(video_file)
+                if audio_file and os.path.exists(audio_file):
+                    os.remove(audio_file)
                 if res.status_code in [200, 204]:
                     return
             except Exception as err:
                 print(f"Discord video upload error: {err}")
                 if os.path.exists(video_file):
                     os.remove(video_file)
+                if audio_file and os.path.exists(audio_file):
+                    os.remove(audio_file)
 
-    # BRANCH 1.5: SoundCloud link audio download & playable attachment
-    sc_match = re.search(r"(https?://(?:www\.|m\.|on\.)?soundcloud\.com/[^\s<>\"')]+)", f"{post_text} {post_url}")
-    if sc_match:
-        sc_url = sc_match.group(1)
+    # Fetch image bytes (if the post has a photo) so SoundCloud + Photo can share one message
+    img_bytes, fallback_img_url = fetch_post_image(post_data, post_text, headers)
+
+    # BRANCH 2: SoundCloud Audio (+ optional Photo in the exact same Discord post)
+    if sc_url:
         audio_file, display_filename = download_soundcloud_with_ytdlp(sc_url)
         if audio_file:
             try:
                 file_size_mb = os.path.getsize(audio_file) / (1024 * 1024)
                 print(f"Downloaded SoundCloud track ({file_size_mb:.2f} MB). Uploading to Discord...")
                 mime_type = "audio/mp4" if display_filename.endswith(".m4a") else "audio/mpeg"
+
                 payload = {"content": content}
-                with open(audio_file, "rb") as f:
+                if img_bytes:
+                    payload["embeds"] = [{"image": {"url": "attachment://post_image.jpg"}}]
+                elif fallback_img_url:
+                    payload["embeds"] = [{"image": {"url": fallback_img_url}}]
+
+                with open(audio_file, "rb") as af:
                     files = {
                         "payload_json": (None, json.dumps(payload), "application/json"),
-                        "file": (display_filename, f, mime_type),
+                        "files[0]": (display_filename, af, mime_type),
                     }
+                    if img_bytes:
+                        files["files[1]"] = ("post_image.jpg", io.BytesIO(img_bytes), "image/jpeg")
+
                     res = requests.post(DISCORD_WEBHOOK_URL, files=files, timeout=90)
-                print(f"Direct Discord upload (playable audio): status {res.status_code}")
+
+                print(f"Direct Discord upload (playable audio{' + image' if img_bytes else ''}): status {res.status_code}")
                 if os.path.exists(audio_file):
                     os.remove(audio_file)
                 if res.status_code in [200, 204]:
@@ -211,77 +242,29 @@ def send_to_discord(post_data):
                 if os.path.exists(audio_file):
                     os.remove(audio_file)
 
-    # BRANCH 2: High-res thumbnail / photo embed
-    image_url = None
-    user_data = post_data.get("user") or {}
-
-    candidates = [
-        first_media.get("thumbnail"),
-        first_media.get("largeUrl"),
-        first_media.get("originalUrl"),
-        post_data.get("imageUrl"),
-        post_data.get("image"),
-    ]
-
-    # Only look at the avatar if this is an actual profile picture update
-    is_pfp_update = "profile picture" in post_text.lower() or "profile photo" in post_text.lower()
-    if is_pfp_update:
-        candidates.extend([
-            user_data.get("profilePic"),
-            user_data.get("profile_picture"),
-            post_data.get("profilePicture"),
-        ])
-
-    for candidate in candidates:
-        if candidate and isinstance(candidate, str):
-            candidate_clean = candidate.strip()
-            if "fbcdn.net" in candidate_clean or any(ext in candidate_clean.lower() for ext in [".jpg", ".jpeg", ".png", ".webp"]):
-                image_url = candidate_clean
-                break
-
-    if image_url:
-        download_headers = {
-            **headers,
-            "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-        }
-        urls_to_try = [image_url]
-        # If regional edge hostname fails DNS, retry against Facebook's global scontent.xx.fbcdn.net edge
-        alt_url = re.sub(r"https://scontent\.[^/]+\.fbcdn\.net", "https://scontent.xx.fbcdn.net", image_url)
-        if alt_url != image_url:
-            urls_to_try.append(alt_url)
-
-        for attempt_url in urls_to_try:
-            try:
-                print(f"Downloading image asset: {attempt_url[:60]}...")
-                img_res = requests.get(attempt_url, headers=download_headers, timeout=20)
-                if img_res.status_code == 200 and len(img_res.content) > 0:
-                    payload = {
-                        "content": content,
-                        "embeds": [{"image": {"url": "attachment://post_image.jpg"}}],
-                    }
-                    files = {
-                        "payload_json": (None, json.dumps(payload), "application/json"),
-                        "files[0]": ("post_image.jpg", io.BytesIO(img_res.content), "image/jpeg"),
-                    }
-                    res = requests.post(DISCORD_WEBHOOK_URL, files=files, timeout=30)
-                    print(f"Direct Discord upload (image/thumbnail): status {res.status_code}")
-                    return
-                else:
-                    print(f"Image download returned HTTP {img_res.status_code}")
-            except Exception as err:
-                print(f"Image download error on {attempt_url[:45]}...: {err}")
-
-        # Final fallback if all downloads fail
-        print("All image downloads failed, falling back to URL embed...")
+    # BRANCH 3: Photo-only post (or fallback if SoundCloud download failed)
+    if img_bytes:
         payload = {
             "content": content,
-            "embeds": [{"image": {"url": urls_to_try[-1]}}],
+            "embeds": [{"image": {"url": "attachment://post_image.jpg"}}],
+        }
+        files = {
+            "payload_json": (None, json.dumps(payload), "application/json"),
+            "files[0]": ("post_image.jpg", io.BytesIO(img_bytes), "image/jpeg"),
+        }
+        res = requests.post(DISCORD_WEBHOOK_URL, files=files, timeout=30)
+        print(f"Direct Discord upload (image/thumbnail): status {res.status_code}")
+        return
+    elif fallback_img_url:
+        payload = {
+            "content": content,
+            "embeds": [{"image": {"url": fallback_img_url}}],
         }
         res = requests.post(DISCORD_WEBHOOK_URL, json=payload, timeout=30)
         print(f"Direct Discord upload (image URL embed): status {res.status_code}")
         return
 
-    # BRANCH 3: Plain text fallback
+    # BRANCH 4: Plain text fallback
     payload = {"content": content}
     res = requests.post(DISCORD_WEBHOOK_URL, json=payload, timeout=30)
     print(f"Direct Discord upload (plain text): status {res.status_code}")
