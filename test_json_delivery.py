@@ -47,6 +47,30 @@ def download_reel_with_ytdlp(url, output_filename="reel.mp4"):
         print(f"yt-dlp download failed: {e}")
     return None
 
+def download_soundcloud_with_ytdlp(url, output_base="temp_sc_track"):
+    ydl_opts = {
+        "format": "bestaudio[ext=m4a]/bestaudio/best",
+        "outtmpl": f"{output_base}.%(ext)s",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "max_filesize": 24 * 1024 * 1024,  # Stay under Discord's 25 MB limit
+    }
+    try:
+        print(f"Attempting SoundCloud audio download via yt-dlp for: {url}")
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            downloaded_file = ydl.prepare_filename(info)
+            title = info.get("title") or "soundcloud_track"
+            # Clean filename for Discord attachment
+            safe_title = re.sub(r'[\\/*?:"<>|]', "", title).strip() or "soundcloud_track"
+            ext = os.path.splitext(downloaded_file)[1] or ".m4a"
+            if os.path.exists(downloaded_file) and os.path.getsize(downloaded_file) > 0:
+                return downloaded_file, f"{safe_title}{ext}"
+    except Exception as e:
+        print(f"SoundCloud yt-dlp download failed: {e}")
+    return None, None
+
 def send_to_discord(post_data):
     if not DISCORD_WEBHOOK_URL:
         print("Error: Webhook URL secret not set.")
@@ -105,6 +129,33 @@ def send_to_discord(post_data):
                 print(f"Discord video upload error: {err}")
                 if os.path.exists(video_file):
                     os.remove(video_file)
+
+    # BRANCH 1.5: SoundCloud link audio download & playable attachment
+    sc_match = re.search(r"(https?://(?:www\.|m\.|on\.)?soundcloud\.com/[^\s<>\"')]+)", f"{post_text} {post_url}")
+    if sc_match:
+        sc_url = sc_match.group(1)
+        audio_file, display_filename = download_soundcloud_with_ytdlp(sc_url)
+        if audio_file:
+            try:
+                file_size_mb = os.path.getsize(audio_file) / (1024 * 1024)
+                print(f"Downloaded SoundCloud track ({file_size_mb:.2f} MB). Uploading to Discord...")
+                mime_type = "audio/mp4" if display_filename.endswith(".m4a") else "audio/mpeg"
+                payload = {"content": content}
+                with open(audio_file, "rb") as f:
+                    files = {
+                        "payload_json": (None, json.dumps(payload), "application/json"),
+                        "file": (display_filename, f, mime_type),
+                    }
+                    res = requests.post(DISCORD_WEBHOOK_URL, files=files, timeout=90)
+                print(f"Direct Discord upload (playable audio): status {res.status_code}")
+                if os.path.exists(audio_file):
+                    os.remove(audio_file)
+                if res.status_code in [200, 204]:
+                    return
+            except Exception as err:
+                print(f"Discord audio upload error: {err}")
+                if os.path.exists(audio_file):
+                    os.remove(audio_file)
 
     # BRANCH 2: High-res thumbnail / photo embed
     image_url = None
