@@ -215,6 +215,26 @@ def fetch_post_image(post_data, post_text, headers):
 
     return None, urls_to_try[-1]
 
+def is_profile_pic_update(post_data, post_text):
+    if "profile picture" in post_text.lower() or "profile photo" in post_text.lower():
+        return True
+
+    media = post_data.get("media") or []
+    first_media = media[0] if (isinstance(media, list) and len(media) > 0 and isinstance(media[0], dict)) else {}
+    thumb_url = str(first_media.get("thumbnail") or "")
+
+    # Meta's CDN tag _nc_sid=6ee11a specifically denotes the Profile Pictures album
+    if "_nc_sid=6ee11a" in thumb_url:
+        return True
+
+    # Check if the post's image filename matches the user's current profilePic filename
+    user_data = post_data.get("user") or {}
+    pfp_url = str(user_data.get("profilePic") or "")
+    pfp_match = re.search(r"/(\d+_\d+_\d+_n\.)", pfp_url)
+    if pfp_match and pfp_match.group(1) in thumb_url:
+        return True
+
+    return False
 
 def send_to_discord(post_data, target_url):
     if not target_url:
@@ -227,15 +247,28 @@ def send_to_discord(post_data, target_url):
     post_url = post_data.get("url") or post_data.get("postUrl") or ""
     post_text = post_data.get("text") or post_data.get("postText") or ""
 
-    content_lines = [
-        "------------------------------------",
-        f"**POSTED:** <t:{unix_time}:f> (<t:{unix_time}:R>)",
-        "",
-        f"<{post_url}>",
-        "",
-        post_text,
-        "\u200b",
-    ]
+    is_pfp = is_profile_pic_update(post_data, post_text)
+
+    if is_pfp:
+        content_lines = [
+            "------------------------------------",
+            f"**PROFILE PHOTO UPDATED:** <t:{unix_time}:f> (<t:{unix_time}:R>)",
+            "",
+            f"<{post_url}>",
+        ]
+        if post_text.strip():
+            content_lines.extend(["", post_text])
+        content_lines.append("\u200b")
+    else:
+        content_lines = [
+            "------------------------------------",
+            f"**POSTED:** <t:{unix_time}:f> (<t:{unix_time}:R>)",
+            "",
+            f"<{post_url}>",
+            "",
+            post_text,
+            "\u200b",
+        ]
     content = "\n".join(content_lines)
 
     headers = {
