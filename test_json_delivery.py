@@ -163,8 +163,6 @@ def send_to_discord(post_data):
         content_lines = [
             "------------------------------------",
             f"**PROFILE PHOTO UPDATED:** <t:{unix_time}:f> (<t:{unix_time}:R>)",
-            "",
-            f"<{post_url}>",
         ]
         if post_text.strip():
             content_lines.extend(["", post_text])
